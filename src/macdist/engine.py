@@ -255,14 +255,14 @@ def preflight(app, config, runner, check_credentials=False):
     app, executable, info, source_hash = inspect_app(app, config)
     for tool in ("notarytool", "stapler"):
         runner.run(["/usr/bin/xcrun", "--find", tool])
-    identities, _ = runner.run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"])
+    identities, _ = runner.run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"]
+                               + ([config["signing_keychain"]] if "signing_keychain" in config else []))
     matches = re.findall(r'\b([A-Fa-f0-9]{40})\s+"' + re.escape(config["signing_identity"]) + '"', identities)
     if len(matches) != 1:
         raise DistributionError("Expected exactly one valid matching signing identity in Keychain.")
     architecture, _ = runner.run(["/usr/bin/lipo", "-archs", executable])
     if check_credentials:
-        runner.json(["/usr/bin/xcrun", "notarytool", "history", "--keychain-profile",
-                     config["keychain_profile"], "--output-format", "json"], timeout=60)
+        runner.json(["/usr/bin/xcrun", "notarytool", "history"] + notary_arguments({"config": config}), timeout=60)
     return {"app": str(app), "bundle_id": info["CFBundleIdentifier"],
             "version": info.get("CFBundleShortVersionString"),
             "minimum_macos": info.get("LSMinimumSystemVersion"),
@@ -356,6 +356,8 @@ def prepare(app, run, config, entitlements, runner=None):
         for target in signing_targets(staged):
             command = ["/usr/bin/codesign", "--force", "--sign", report["identity_sha1"],
                        "--timestamp", "--options", "runtime"]
+            if "signing_keychain" in config:
+                command += ["--keychain", config["signing_keychain"]]
             if target in (staged, main_executable) or target.suffix.lower() in (".app", ".xpc"):
                 command += ["--entitlements", run / "entitlements.plist"]
             runner.run(command + [target])
@@ -371,8 +373,28 @@ def prepare(app, run, config, entitlements, runner=None):
     return run
 
 
-def notary_arguments(state):
-    return ["--keychain-profile", state["config"]["keychain_profile"], "--output-format", "json"]
+def notary_arguments(state, output_format="json"):
+    config = state["config"]
+    profile = config["keychain_profile"]
+    mode = config.get("notary_auth", "keychain")
+    if mode == "keychain":
+        options = ["--keychain-profile", profile]
+    elif mode == "api-key":
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", profile):
+            raise DistributionError("Invalid API profile name.")
+        directory = Path.home() / ".config/apple-notary"
+        fields = (directory / (profile + ".conf")).read_text(encoding="ascii").split()
+        if (len(fields) != 2 or not re.fullmatch(r"[A-Z0-9]{10}", fields[0])
+                or not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", fields[1])):
+            raise DistributionError("Expected a key ID and issuer UUID in the API profile.")
+        key_id, issuer = fields
+        key = directory / f"AuthKey_{key_id}.p8"
+        if not key.is_file() or key.is_symlink() or key.stat().st_uid != os.getuid() or key.stat().st_mode & 0o077:
+            raise DistributionError("Expected a private, user-owned API key file.")
+        options = ["--key", str(key), "--key-id", key_id, "--issuer", issuer]
+    else:
+        raise DistributionError("Unsupported notarization authentication mode.")
+    return options + ["--output-format", output_format]
 
 
 def submission_id(value):
@@ -386,6 +408,7 @@ def submit(run, state, runner, progress=False):
     if state["stage"] != "signed" or state["submission_id"]:
         raise DistributionError("This run has already attempted submission, or is not signed. Never replay submit.")
     assert_unchanged(run, state)
+    options = notary_arguments(state, "normal" if progress else "json")
     # Write before dispatch: even a crash or lost response must not permit a second upload.
     state["stage"] = "submission_attempted"
     save_json(run / "state.json", state)
@@ -402,14 +425,13 @@ def submit(run, state, runner, progress=False):
                     state["stage"] = "uploading"
                     save_json(run / "state.json", state)
                     output.event("submission.recorded", "Submission ID recorded: " + identifier, submission_id=identifier)
-        runner.stream(["/usr/bin/xcrun", "notarytool", "submit", run / "submission.zip", "--no-wait",
-                       "--keychain-profile", state["config"]["keychain_profile"],
-                       "--output-format", "normal", "--progress"], remember_identifier, timeout=900)
+        runner.stream(["/usr/bin/xcrun", "notarytool", "submit", run / "submission.zip", "--no-wait"]
+                      + options + ["--progress"], remember_identifier, timeout=900)
         if not state["submission_id"]:
             raise DistributionError("Upload returned no submission ID; inspect progress log, do not replay submit.")
     else:
         response = runner.json(["/usr/bin/xcrun", "notarytool", "submit", run / "submission.zip",
-                                "--no-wait"] + notary_arguments(state), timeout=900)
+                                "--no-wait"] + options, timeout=900)
         state["submission_id"] = submission_id(response.get("id"))
     state["stage"] = "submitted"
     save_json(run / "state.json", state)
@@ -579,7 +601,7 @@ def package(run, state, runner, keep_working_artifacts=False):
         cleanup(run, state)
 
 
-def execute(args, config=None):
+def execute(args, config=None, *, signing_password=None):
     if sys.platform != "darwin":
         raise DistributionError("Distribution operations require macOS.")
     if args.command in ("preflight", "prepare", "distribute"):
@@ -589,10 +611,11 @@ def execute(args, config=None):
             report = preflight(args.app.expanduser(), config, Runner(), args.check_credentials)
             output.event("preflight.completed", json.dumps(report, indent=2), report=report)
             return 0
-        # A release validates authentication before making any new run.
-        if args.command == "distribute":
-            preflight(args.app.expanduser(), config, Runner(), check_credentials=True)
-        run = prepare(args.app, args.run, config, args.entitlements)
+        from .keychain import signing_session
+        with signing_session(config, signing_password):
+            if args.command == "distribute":
+                preflight(args.app.expanduser(), config, Runner(), check_credentials=True)
+            run = prepare(args.app, args.run, config, args.entitlements)
         if args.command == "prepare":
             output.event("run.prepared", "Signed, not submitted: " + str(run))
             return 0
@@ -601,6 +624,17 @@ def execute(args, config=None):
     with locked(run):
         state = load_state(run)
         runner = Runner(run / "logs")
+        if args.command == "wait":
+            identifier = submission_id(state.get("submission_id"))
+            if identifier != submission_id(args.submission_id) or state["stage"] != "submitted" or args.timeout <= 0:
+                raise DistributionError("Expected a submitted run, matching ID and positive wait timeout.")
+            assert_unchanged(run, state)
+            result = runner.json(["/usr/bin/xcrun", "notarytool", "wait", identifier,
+                                  "--timeout", f"{args.timeout}s"] + notary_arguments(state), timeout=args.timeout + 30)
+            if result.get("id") != identifier or result.get("status") != "Accepted":
+                raise DistributionError("Apple did not confirm acceptance of this submission.")
+            output.result(submission_id=identifier, notary_status="Accepted", ready=False)
+            return 0
         if args.command == "cleanup":
             cleanup(run, state, keep_app=args.keep_app)
             return 0

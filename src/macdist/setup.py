@@ -12,8 +12,8 @@ from .config import load_user, validate_profile, validate_publishing_profile
 from .engine import DistributionError
 
 
-def identities():
-    result = subprocess.run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+def identities(keychain=None):
+    result = subprocess.run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"] + ([keychain] if keychain else []),
                             capture_output=True, text=True, check=True, timeout=30)
     return re.findall(r'\b([A-Fa-f0-9]{40})\s+"(Developer ID Application:[^"\n]+)"', result.stdout)
 

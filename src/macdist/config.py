@@ -29,7 +29,11 @@ def string(value, name):
 
 
 def validate_profile(profile):
-    table(profile, PROFILE_KEYS)
+    table(profile, PROFILE_KEYS, {"notary_auth", "signing_keychain"})
+    if profile.get("notary_auth", "keychain") not in ("keychain", "api-key"):
+        raise DistributionError("Unsupported notary_auth.")
+    if "signing_keychain" in profile and not Path(string(profile["signing_keychain"], "signing_keychain")).is_absolute():
+        raise DistributionError("signing_keychain must be an absolute path.")
     for key, value in profile.items():
         string(value, key)
     if not re.fullmatch(r"[A-Z0-9]{10}", profile["team_id"]):

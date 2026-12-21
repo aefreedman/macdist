@@ -10,7 +10,8 @@ from . import __version__
 
 def info():
     result = {"version": __version__, "installed_distribution_version": None,
-              "source_commit": None, "editable": None, "executable": sys.executable}
+              "source_commit": None, "editable": None, "executable": sys.executable,
+              "bounded_notary_wait": True}
     try:
         distribution = metadata.distribution("macdist")
         result["installed_distribution_version"] = distribution.version
