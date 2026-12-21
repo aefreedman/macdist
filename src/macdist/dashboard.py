@@ -220,8 +220,10 @@ class Monitor:
         _, state = self.state(name)
         identifier = distribute.submission_id(state.get("submission_id"))
         configuration = state.get("config", {})
-        if not isinstance(configuration, dict) or any(configuration.get(key) != self.config[key]
-                                                     for key in ("team_id", "bundle_id", "keychain_profile")):
+        if (not isinstance(configuration, dict)
+                or configuration.get("notary_auth", "keychain") != self.config.get("notary_auth", "keychain")
+                or any(configuration.get(key) != self.config[key]
+                       for key in ("team_id", "bundle_id", "keychain_profile"))):
             raise ValueError("Run configuration differs from this dashboard's trusted config.")
         with self.mutex:
             cached = self.cache.get(name, {})
@@ -240,7 +242,7 @@ class Monitor:
 
     def _refresh(self, name, identifier):
         try:
-            options = ["--keychain-profile", self.config["keychain_profile"], "--output-format", "json"]
+            options = distribute.notary_arguments({"config": self.config})
             response = self.query(["/usr/bin/xcrun", "notarytool", "info", identifier] + options)
             if distribute.submission_id(response.get("id")) != identifier:
                 raise ValueError("Apple returned a different submission ID.")

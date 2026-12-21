@@ -126,6 +126,62 @@ class DistributionTests(unittest.TestCase):
              "sha256": archive_hash or self.state["archive_sha256"]},
         ]
 
+    def test_api_key_wait_checks_id_and_leaves_acceptance_to_package(self):
+        from macdist.cli import parser
+        directory = self.root / ".config/apple-notary"
+        directory.mkdir(parents=True)
+        issuer = str(uuid.uuid4())
+        (directory / "example-notary.conf").write_text("AB12345678 " + issuer)
+        key = directory / "AuthKey_AB12345678.p8"
+        key.write_text("fixture secret")
+        key.chmod(0o600)
+        identifier = str(uuid.uuid4())
+        self.state.update(stage="submitted", submission_id=identifier, config=dict(CONFIG, notary_auth="api-key"))
+        tool.save_json(self.run / "state.json", self.state)
+        args = parser().parse_args(["wait", "--run", str(self.run), "--timeout", "45",
+                                    "--submission-id", identifier])
+        with patch.object(Path, "home", return_value=self.root), patch.object(tool.sys, "platform", "darwin"), \
+                patch.object(tool.Runner, "json") as query:
+            query.return_value = {"id": identifier, "status": "Accepted"}
+            self.assertEqual(tool.execute(args), 0)
+            query.assert_called_once_with(["/usr/bin/xcrun", "notarytool", "wait", identifier, "--timeout", "45s",
+                                           "--key", str(key), "--key-id", "AB12345678", "--issuer", issuer,
+                                           "--output-format", "json"], timeout=75)
+            self.assertEqual(tool.load_state(self.run), self.state)
+            query.return_value = {"id": str(uuid.uuid4()), "status": "Accepted"}
+            with self.assertRaises(tool.DistributionError):
+                tool.execute(args)
+            key.chmod(0o644)
+            with self.assertRaises(tool.DistributionError):
+                tool.execute(args)
+            self.assertEqual(query.call_count, 2)
+
+    def test_missing_api_profile_never_falls_back_or_burns_submit(self):
+        self.state["config"] = dict(CONFIG, notary_auth="api-key")
+        runner = FakeRunner()
+        with patch.object(Path, "home", return_value=self.root), self.assertRaises(FileNotFoundError):
+            tool.submit(self.run, self.state, runner, progress=True)
+        self.assertEqual(self.state["stage"], "signed")
+        self.assertFalse(runner.commands)
+
+    def test_signing_session_relocks_on_failure(self):
+        from macdist.keychain import signing_session
+        path = self.root / "example.keychain-db"
+        path.touch()
+        config = dict(signing_keychain=str(path))
+        with patch("macdist.keychain.c.CDLL") as library:
+            security = library.return_value
+            security.SecKeychainOpen.return_value = security.SecKeychainGetStatus.return_value = 0
+            security.SecKeychainUnlock.return_value = security.SecKeychainLock.return_value = 0
+            with self.assertRaises(tool.DistributionError):
+                with signing_session(config, None):
+                    self.fail("missing password accepted")
+            with self.assertRaises(ValueError):
+                with signing_session(config, "fixture"):
+                    raise ValueError("signing failed")
+            security.SecKeychainUnlock.assert_called_once()
+            security.SecKeychainLock.assert_called_once()
+
     def test_inspection_checks_bundle_identifier(self):
         config = dict(CONFIG, bundle_id="com.wrong.app")
         with self.assertRaisesRegex(tool.DistributionError, "Bundle ID mismatch"):
@@ -350,7 +406,8 @@ class DistributionTests(unittest.TestCase):
 
         runner.run = execute
         with patch.object(tool, "preflight", return_value=report), patch.object(tool, "verify_signatures"):
-            tool.prepare(source, output, CONFIG, Path(__file__).parent / "fixtures/unity-mono.entitlements", runner)
+            tool.prepare(source, output, dict(CONFIG, signing_keychain="/example.keychain-db"),
+                         Path(__file__).parent / "fixtures/unity-mono.entitlements", runner)
         self.assertEqual(tool.tree_hash(source), before)
         self.assertFalse((output / "staged" / sibling.name).exists())
         self.assertEqual(tool.load_state(output)["stage"], "signed")
@@ -358,6 +415,7 @@ class DistributionTests(unittest.TestCase):
         signing = [command for command in runner.commands if command[0] == "/usr/bin/codesign"]
         self.assertTrue(signing)
         self.assertTrue(all("--deep" not in command for command in signing))
+        self.assertTrue(all(command[command.index("--keychain") + 1] == "/example.keychain-db" for command in signing))
         self.assertEqual(signing[-1][-1], str(output / "staged/Example.app"))
 
     def test_package_staples_before_zip_and_preserves_submitted_tree(self):

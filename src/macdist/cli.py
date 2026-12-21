@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tomllib
 
 from . import __version__, engine, publish, output, build_info
+from .keychain import signing_session
 from .config import load_project, user_config_path
 from .setup import identities, setup
 
@@ -38,9 +40,12 @@ def parser():
             if name == "distribute":
                 command.add_argument("--progress", action="store_true")
                 command.add_argument("--keep-working-artifacts", action="store_true")
-    for name in ("submit", "status", "resume", "package", "reconcile", "cleanup"):
+    for name in ("submit", "wait", "status", "resume", "package", "reconcile", "cleanup"):
         command = commands.add_parser(name)
         command.add_argument("--run", required=True, type=Path)
+        if name == "wait":
+            command.add_argument("--submission-id", required=True)
+            command.add_argument("--timeout", required=True, type=int, help="Apple wait limit in seconds")
         if name == "submit":
             command.add_argument("--progress", action="store_true")
         if name in ("resume", "package"):
@@ -86,15 +91,16 @@ def doctor(project, args):
     runner = engine.Runner()
     for tool in ("notarytool", "stapler"):
         runner.run(["/usr/bin/xcrun", "--find", tool])
-    matches = [fingerprint for fingerprint, label in identities() if label == project.config["signing_identity"]]
+    available = identities(project.config.get("signing_keychain"))
+    matches = [fingerprint for fingerprint, label in available if label == project.config["signing_identity"]]
     if len(matches) != 1:
         raise engine.DistributionError("Expected exactly one valid matching certificate/private key in Keychain.")
     if args.app:
         report = engine.preflight(args.app.expanduser(), project.config, runner, args.check_credentials)
     else:
         if args.check_credentials:
-            runner.json(["/usr/bin/xcrun", "notarytool", "history", "--keychain-profile",
-                         project.config["keychain_profile"], "--output-format", "json"], timeout=60)
+            runner.json(["/usr/bin/xcrun", "notarytool", "history"]
+                        + engine.notary_arguments({"config": project.config}), timeout=60)
         report = {"identity_sha1": matches[0], "credentials_checked": args.check_credentials}
     report = {"project": str(project.path), "config": project.config,
               "entitlements": str(project.entitlements), **report}
@@ -105,6 +111,7 @@ def doctor(project, args):
 
 
 def _dispatch(args):
+    password = os.environ.pop("MACDIST_SIGNING_KEYCHAIN_PASSWORD", None)
     root = parser()
     if args.command in ("publish", "publish-status", "pick-itch"):
         if not 1 <= args.timeout <= 14400:
@@ -151,8 +158,6 @@ def _dispatch(args):
         if args.command in ("doctor", "preflight", "prepare", "distribute"):
             project = load_project(args.project, args.user_config)
             config = project.config
-            if args.command == "doctor":
-                return doctor(project, args)
             args.entitlements = project.entitlements
             if args.command in ("prepare", "distribute") and args.name is not None:
                 if not args.name.strip() or any(ord(c) < 32 for c in args.name) or args.name in (".", "..") or Path(args.name).name != args.name or "\\" in args.name:
@@ -160,6 +165,13 @@ def _dispatch(args):
                 args.run = project.runs_dir / args.name
         if output.current() is not None and getattr(args, "run", None) is not None:
             output.current().run = args.run.expanduser().resolve()
+        if config is not None:
+            if args.command in ("prepare", "distribute"):
+                return engine.execute(args, config, signing_password=password)
+            with signing_session(config, password):
+                if args.command == "doctor":
+                    return doctor(project, args)
+                return engine.execute(args, config)
         return engine.execute(args, config)
     except publish.PublishingError as error:
         output.event("workflow.error", f"Publishing stopped: {error}", error_type=type(error).__name__)
